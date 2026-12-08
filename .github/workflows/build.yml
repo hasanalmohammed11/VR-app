@@ -1,0 +1,46 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Create android folder if missing
+        run: |
+          if [ ! -d android ]; then
+            flutter create --platforms=android --project-name ar_windows --org com.arwindows /tmp/gen
+            cp -r /tmp/gen/android ./android
+          fi
+
+      - name: Patch Android config (camera, internet, minSdk 24)
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          if ! grep -q "android.permission.CAMERA" "$MANIFEST"; then
+            sed -i '0,/<manifest[^>]*>/s//&\n    <uses-permission android:name="android.permission.CAMERA"\/>\n    <uses-permission android:name="android.permission.INTERNET"\/>/' "$MANIFEST"
+          fi
+          sed -i 's/flutter\.minSdkVersion/24/' android/app/build.gradle* || true
+
+      - run: flutter pub get
+
+      - run: flutter build apk --release --no-shrink
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ar-windows-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
