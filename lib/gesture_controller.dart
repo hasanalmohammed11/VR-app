@@ -66,21 +66,15 @@ class GestureController {
   double _scaleStartDist = 1;
   Size _scaleStartSize = Size.zero;
 
-  double _d(Landmark a, Landmark b) {
-    final dx = (a.x - b.x) * aspect;
-    final dy = a.y - b.y;
-    return sqrt(dx * dx + dy * dy);
-  }
-
   void update(List<Hand> hands) {
     final infos = <_Obs>[];
     for (final h in hands.take(2)) {
       final l = h.landmarks;
       if (l.length < 21) continue;
-      final size = max(_d(l[0], l[9]), 0.001);
-      final ratio = _d(l[4], l[8]) / size;
-      final c = mapPoint((l[4].x + l[8].x) / 2, (l[4].y + l[8].y) / 2);
       final pts = [for (final p in l) mapPoint(p.x, p.y)];
+      final size = max((pts[0] - pts[9]).distance, 1.0);
+      final ratio = (pts[4] - pts[8]).distance / size;
+      final c = (pts[4] + pts[8]) / 2;
       var open = ratio > 0.55;
       for (final f in const [
         [8, 6],
@@ -88,7 +82,9 @@ class GestureController {
         [16, 14],
         [20, 18]
       ]) {
-        if (_d(l[0], l[f[0]]) < _d(l[0], l[f[1]]) * 1.15) open = false;
+        final tip = (pts[0] - pts[f[0]]).distance;
+        final pip = (pts[0] - pts[f[1]]).distance;
+        if (tip < pip * 1.15) open = false;
       }
       infos.add(_Obs(pts, c, ratio, open));
     }
