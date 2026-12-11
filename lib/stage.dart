@@ -36,8 +36,6 @@ class _StageState extends State<Stage> with WidgetsBindingObserver {
 
   static const double _panelH = 360;
 
-  bool get _mirrorX => cam.isFront != calib.flipX;
-
   @override
   void initState() {
     super.initState();
@@ -92,29 +90,39 @@ class _StageState extends State<Stage> with WidgetsBindingObserver {
     if (!cam.ready || _screen.isEmpty) return;
     final ps = cam.controller?.value.previewSize;
     if (ps == null) return;
-    gc.aspect = ps.shortestSide / ps.longestSide;
     gc.update(hands);
   }
 
-  /// يحوّل إحداثيات الصورة (0..1) إلى إحداثيات الشاشة مع المعايرة.
+  /// يحوّل إحداثيات الحزمة (بحسب اتجاه حساس الكاميرا الخام) إلى الشاشة.
+  /// نفس معادلة مثال الحزمة الرسمي: تدوير بزاوية الحساس، وقلب للأمامية.
   Offset _map(double nx, double ny) {
-    final ps = cam.controller!.value.previewSize!;
-    final pw = ps.shortestSide; // عمودي
-    final ph = ps.longestSide;
+    final ctrl = cam.controller!;
+    final ps = ctrl.value.previewSize!;
+    final w = math.max(ps.width, ps.height); // الضلع الطويل للحساس
+    final h = math.min(ps.width, ps.height); // الضلع القصير
+    final desc = ctrl.description;
+    final x = (nx - 0.5) * w;
+    var y = (ny - 0.5) * h;
+    if (desc.lensDirection == CameraLensDirection.front) y = -y;
+    final a = desc.sensorOrientation * math.pi / 180;
+    final rx = x * math.cos(a) - y * math.sin(a);
+    final ry = x * math.sin(a) + y * math.cos(a);
+    var u = 0.5 + rx / h; // 0..1 على عرض المعاينة العمودية
+    var v = 0.5 + ry / w; // 0..1 على ارتفاعها
+    if (calib.flipX) u = 1 - u;
+    if (calib.flipY) v = 1 - v;
+
+    // المعاينة تملأ الشاشة (cover)
     final sw = _screen.width;
     final sh = _screen.height;
-    final scale = math.max(sw / pw, sh / ph);
-    final dw = pw * scale;
-    final dh = ph * scale;
-    final ox = (sw - dw) / 2;
-    final oy = (sh - dh) / 2;
-    final x = _mirrorX ? 1 - nx : nx;
-    final y = calib.flipY ? 1 - ny : ny;
-    var px = ox + x * dw;
-    var py = oy + y * dh;
-    px = sw / 2 + (px - sw / 2) * calib.scaleX + calib.offX;
-    py = sh / 2 + (py - sh / 2) * calib.scaleY + calib.offY;
-    return Offset(px, py);
+    final scale = math.max(sw / h, sh / w);
+    final dw = h * scale;
+    final dh = w * scale;
+    var sx = (sw - dw) / 2 + u * dw;
+    var sy = (sh - dh) / 2 + v * dh;
+    sx = sw / 2 + (sx - sw / 2) * calib.scaleX + calib.offX;
+    sy = sh / 2 + (sy - sh / 2) * calib.scaleY + calib.offY;
+    return Offset(sx, sy);
   }
 
   bool _isUiAt(Offset p) {
@@ -208,23 +216,14 @@ class _StageState extends State<Stage> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-              // يدك الحقيقية فوق النوافذ
-              if (calib.handOnTop && cam.ready)
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: ClipPath(
-                      clipper: HandClipper(gc.poses, calib.maskScale),
-                      child: _cameraLayer(),
-                    ),
-                  ),
-                ),
               // هيكل اليد والمؤشر
               Positioned.fill(
                 child: IgnorePointer(
                   child: ValueListenableBuilder<List<HandPose>>(
                     valueListenable: gc.poses,
                     builder: (_, list, __) => CustomPaint(
-                      painter: HandPainter(list, showSkeleton),
+                      painter: HandPainter(
+                          list, showSkeleton, calib.handOnTop, calib.maskScale),
                     ),
                   ),
                 ),
@@ -256,10 +255,11 @@ class _StageState extends State<Stage> with WidgetsBindingObserver {
                       () => setState(() => showSkeleton = !showSkeleton),
                       active: showSkeleton,
                     ),
-                    _RoundBtn(
+                    _PillBtn(
                       Icons.tune,
+                      'معايرة',
                       () => setState(() => _panelOpen = !_panelOpen),
-                      active: _panelOpen,
+                      highlight: _panelOpen,
                     ),
                     const Spacer(),
                     _RoundBtn(
@@ -299,7 +299,7 @@ class _StageState extends State<Stage> with WidgetsBindingObserver {
                         'قرصة = نقر / سحب النافذة من عنوانها\n'
                         'قرصة بيدين على نافذة = تكبير وتصغير\n'
                         'كف مفتوحة ثانية = إظهار/إخفاء القائمة\n'
-                        'زر ⚙ = معايرة اليد وتثبيت النوافذ',
+                        'زر «معايرة» = ضبط مطابقة اليد وتثبيت النوافذ',
                         textAlign: TextAlign.center,
                         style: TextStyle(color: Colors.white70, fontSize: 12),
                       ),
@@ -408,9 +408,9 @@ class _StageState extends State<Stage> with WidgetsBindingObserver {
             _sliderRow('تكبير عمودي', calib.scaleY, 0.6, 1.6,
                 (v) => calib.scaleY = v),
             const Divider(color: Colors.white24),
-            _switchRow('يدي الحقيقية فوق النوافذ', calib.handOnTop,
+            _switchRow('يد زجاجية فوق النوافذ', calib.handOnTop,
                 (v) => calib.handOnTop = v),
-            _sliderRow('سماكة قناع اليد', calib.maskScale, 0.5, 2.5,
+            _sliderRow('حجم اليد الزجاجية', calib.maskScale, 0.5, 2.5,
                 (v) => calib.maskScale = v),
             const Divider(color: Colors.white24),
             _switchRow('تثبيت النوافذ بالغرفة', calib.anchored, (v) {
@@ -498,53 +498,50 @@ class _RoundBtn extends StatelessWidget {
   }
 }
 
-/// يقصّ طبقة الكاميرا على شكل اليد فتظهر يدك الحقيقية فوق النوافذ.
-class HandClipper extends CustomClipper<Path> {
-  HandClipper(this.poses, this.maskScale) : super(reclip: poses);
-  final ValueNotifier<List<HandPose>> poses;
-  final double maskScale;
-
-  static const _lines = [
-    [0, 1], [1, 2], [2, 3], [3, 4],
-    [0, 5], [5, 6], [6, 7], [7, 8],
-    [5, 9], [9, 10], [10, 11], [11, 12],
-    [9, 13], [13, 14], [14, 15], [15, 16],
-    [13, 17], [17, 18], [18, 19], [19, 20],
-    [0, 17],
-    // خطوط لملء الكف
-    [0, 9], [0, 13], [1, 5],
-  ];
+class _PillBtn extends StatelessWidget {
+  const _PillBtn(this.icon, this.label, this.onTap, {this.highlight = false});
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+  final bool highlight;
 
   @override
-  Path getClip(Size size) {
-    final path = Path();
-    for (final p in poses.value) {
-      final pts = p.points;
-      if (pts.length < 21) continue;
-      final handSize = (pts[0] - pts[9]).distance;
-      final r = math.max(8.0, handSize * 0.15 * maskScale);
-      for (final b in _lines) {
-        final a = pts[b[0]];
-        final c = pts[b[1]];
-        final n = math.max(1, ((c - a).distance / (r * 0.8)).ceil());
-        for (var i = 0; i <= n; i++) {
-          path.addOval(
-            Rect.fromCircle(center: Offset.lerp(a, c, i / n)!, radius: r),
-          );
-        }
-      }
-    }
-    return path;
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        height: 42,
+        margin: const EdgeInsets.only(right: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(21),
+          color: highlight
+              ? Colors.cyanAccent.withValues(alpha: .3)
+              : Colors.black.withValues(alpha: .45),
+          border:
+              Border.all(color: highlight ? Colors.cyanAccent : Colors.white54),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 18, color: Colors.white),
+            const SizedBox(width: 4),
+            Text(label,
+                style: const TextStyle(color: Colors.white, fontSize: 12)),
+          ],
+        ),
+      ),
+    );
   }
-
-  @override
-  bool shouldReclip(covariant HandClipper oldClipper) => true;
 }
 
+/// يرسم هيكل اليد والمؤشر، ويد زجاجية شفافة فوق النوافذ (لا تخفي شيئاً منها).
 class HandPainter extends CustomPainter {
-  HandPainter(this.poses, this.skeleton);
+  HandPainter(this.poses, this.skeleton, this.glass, this.thickness);
   final List<HandPose> poses;
   final bool skeleton;
+  final bool glass;
+  final double thickness;
 
   static const _bones = [
     [0, 1], [1, 2], [2, 3], [3, 4],
@@ -554,16 +551,84 @@ class HandPainter extends CustomPainter {
     [13, 17], [17, 18], [18, 19], [19, 20],
     [0, 17],
   ];
+  static const _fingers = [
+    [1, 2, 3, 4],
+    [5, 6, 7, 8],
+    [9, 10, 11, 12],
+    [13, 14, 15, 16],
+    [17, 18, 19, 20],
+  ];
+  static const _palm = [0, 1, 2, 5, 9, 13, 17];
+
+  void _shape(Canvas c, List<Offset> pts, double w, Paint base) {
+    base
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..strokeWidth = w;
+    for (final f in _fingers) {
+      final path = Path()..moveTo(pts[f.first].dx, pts[f.first].dy);
+      for (final i in f.skip(1)) {
+        path.lineTo(pts[i].dx, pts[i].dy);
+      }
+      c.drawPath(path, base);
+    }
+    final palm = Path()..moveTo(pts[_palm.first].dx, pts[_palm.first].dy);
+    for (final i in _palm.skip(1)) {
+      palm.lineTo(pts[i].dx, pts[i].dy);
+    }
+    palm.close();
+    base.style = PaintingStyle.fill;
+    c.drawPath(palm, base);
+    base
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = w * 0.9;
+    c.drawPath(palm, base);
+  }
+
+  void _glassHand(Canvas canvas, List<Offset> pts) {
+    final hs = (pts[0] - pts[9]).distance;
+    final w = math.max(10.0, hs * 0.22 * thickness);
+    var bounds = Rect.fromPoints(pts.first, pts.first);
+    for (final p in pts) {
+      bounds = bounds.expandToInclude(Rect.fromCircle(center: p, radius: 1));
+    }
+    bounds = bounds.inflate(w * 2 + 40);
+
+    // ظل ناعم يعطي إحساس أن اليد فوق النافذة
+    canvas.save();
+    canvas.translate(6, 14);
+    canvas.saveLayer(
+        bounds, Paint()..color = Colors.white.withValues(alpha: .35));
+    _shape(
+      canvas,
+      pts,
+      w,
+      Paint()
+        ..color = Colors.black
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 10),
+    );
+    canvas.restore();
+    canvas.restore();
+
+    // جسم اليد الزجاجي (شفاف: محتوى النافذة يبقى ظاهراً)
+    canvas.saveLayer(
+        bounds, Paint()..color = Colors.white.withValues(alpha: .30));
+    _shape(canvas, pts, w, Paint()..color = const Color(0xFFBFEFFF));
+    canvas.restore();
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
     final line = Paint()
-      ..color = Colors.white.withValues(alpha: .45)
+      ..color = Colors.white.withValues(alpha: .55)
       ..strokeWidth = 2
       ..style = PaintingStyle.stroke;
-    final dot = Paint()..color = Colors.cyanAccent.withValues(alpha: .8);
+    final dot = Paint()..color = Colors.cyanAccent.withValues(alpha: .85);
     for (final p in poses) {
-      if (skeleton && p.points.length >= 21) {
+      if (p.points.length < 21) continue;
+      if (glass) _glassHand(canvas, p.points);
+      if (skeleton) {
         for (final b in _bones) {
           canvas.drawLine(p.points[b[0]], p.points[b[1]], line);
         }
