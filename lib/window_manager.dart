@@ -2,6 +2,8 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 
+import 'orientation_tracker.dart';
+
 enum AppKind { clock, notes, calc, browser, stopwatch }
 
 class AppInfo {
@@ -37,20 +39,93 @@ const double kMinH = 150;
 enum WinPart { title, resize, body }
 
 class AppWindow {
-  AppWindow(this.id, this.kind, this.pos, this.size);
+  AppWindow(this.id, this.kind, this.center, this.size, this.dir);
   final int id;
   final AppKind kind;
-  Offset pos;
+  Offset center; // مركز النافذة على الشاشة الآن
   Size size;
-  Rect get rect => pos & size;
+  Vec3 dir; // اتجاهها في العالم (الغرفة)
+  bool visible = true; // false = خلف الكاميرا
+  Rect get rect => Rect.fromCenter(
+      center: center, width: size.width, height: size.height);
+  Offset get topLeft => center - Offset(size.width / 2, size.height / 2);
 }
 
 class WindowManager extends ChangeNotifier {
+  WindowManager(this.tracker);
+
+  final OrientationTracker tracker;
   final List<AppWindow> windows = []; // الأخيرة = الأعلى
   Size screen = const Size(400, 800);
   double topInset = 60;
+  double fov = 60; // درجات (الطول)
+  double camSign = -1; // الخلفية -1، الأمامية +1
+  bool anchored = true;
   int _next = 1;
   int _opened = 0;
+
+  double get _f => (screen.height / 2) / tan(fov * pi / 360);
+
+  /// اتجاه في العالم -> نقطة على الشاشة (أو null إن كان خلف الكاميرا).
+  Offset? project(Vec3 dir) {
+    final d = tracker.worldToDevice(dir);
+    final zc = d.z * camSign;
+    if (zc < 0.08) return null;
+    return Offset(
+      screen.width / 2 + _f * d.x / zc,
+      screen.height / 2 - _f * d.y / zc,
+    );
+  }
+
+  /// نقطة على الشاشة -> اتجاه في العالم.
+  Vec3 unproject(Offset s) {
+    final xc = (s.dx - screen.width / 2) / _f;
+    final yc = -(s.dy - screen.height / 2) / _f;
+    final dev = Vec3(xc, yc, camSign).normalized();
+    return tracker.deviceToWorld(dev);
+  }
+
+  /// يُستدعى مع كل تحديث للحساسات.
+  void refresh() {
+    if (!anchored) return;
+    var changed = false;
+    for (final w in windows) {
+      final p = project(w.dir);
+      if (p == null) {
+        if (w.visible) {
+          w.visible = false;
+          changed = true;
+        }
+      } else {
+        if (!w.visible || (p - w.center).distance > 0.2) changed = true;
+        w.visible = true;
+        w.center = p;
+      }
+    }
+    if (changed) notifyListeners();
+  }
+
+  void reanchorAll() {
+    for (final w in windows) {
+      w.dir = unproject(w.center);
+      w.visible = true;
+    }
+  }
+
+  /// يثبّت النوافذ في أماكنها الحالية على الشاشة بالاتجاه الحالي.
+  void recenter() {
+    reanchorAll();
+    notifyListeners();
+  }
+
+  void setAnchored(bool v) {
+    if (v) reanchorAll();
+    anchored = v;
+    for (final w in windows) {
+      w.visible = true;
+    }
+    notifyListeners();
+  }
 
   AppWindow? byId(int id) {
     for (final w in windows) {
@@ -67,13 +142,16 @@ class WindowManager extends ChangeNotifier {
       min(base.width, screen.width - 16),
       min(base.height, screen.height * 0.6),
     );
-    final x = (24.0 + step * 26)
-        .clamp(0.0, max(0.0, screen.width - size.width))
+    final hw = size.width / 2;
+    final hh = size.height / 2;
+    final cx = (screen.width / 2 + (step - 2) * 26)
+        .clamp(hw, max(hw, screen.width - hw))
         .toDouble();
-    final y = (topInset + 30 + step * 44)
-        .clamp(0.0, max(0.0, screen.height - size.height - 100))
+    final cy = (topInset + 30 + hh + step * 44)
+        .clamp(hh, max(hh, screen.height - hh - 100))
         .toDouble();
-    windows.add(AppWindow(_next++, kind, Offset(x, y), size));
+    final c = Offset(cx, cy);
+    windows.add(AppWindow(_next++, kind, c, size, unproject(c)));
     notifyListeners();
   }
 
@@ -98,34 +176,45 @@ class WindowManager extends ChangeNotifier {
   void move(int id, Offset d) {
     final w = byId(id);
     if (w == null) return;
-    final nx = (w.pos.dx + d.dx)
-        .clamp(-w.size.width + 90, screen.width - 90)
-        .toDouble();
-    final ny =
-        (w.pos.dy + d.dy).clamp(0.0, screen.height - kTitleH - 10).toDouble();
-    w.pos = Offset(nx, ny);
+    final c = w.center + d;
+    final hw = w.size.width / 2;
+    final hh = w.size.height / 2;
+    final nx = c.dx.clamp(-hw + 90, screen.width - 90 + hw).toDouble();
+    final ny = c.dy.clamp(hh, screen.height - kTitleH - 10 + hh).toDouble();
+    w.center = Offset(nx, ny);
+    w.dir = unproject(w.center);
     notifyListeners();
   }
 
+  Size _clampSize(Size s) => Size(
+        s.width.clamp(kMinW, screen.width * 1.2).toDouble(),
+        s.height.clamp(kMinH, screen.height * 0.9).toDouble(),
+      );
+
+  /// تغيير الحجم من الزاوية السفلية اليمنى (الزاوية العليا اليسرى ثابتة).
   void resize(int id, Offset d) {
     final w = byId(id);
     if (w == null) return;
-    setSize(id, Size(w.size.width + d.dx, w.size.height + d.dy));
+    final old = w.size;
+    final ns = _clampSize(Size(old.width + d.dx, old.height + d.dy));
+    w.center += Offset((ns.width - old.width) / 2, (ns.height - old.height) / 2);
+    w.size = ns;
+    w.dir = unproject(w.center);
+    notifyListeners();
   }
 
+  /// تغيير الحجم حول المركز (للتكبير بيدين).
   void setSize(int id, Size s) {
     final w = byId(id);
     if (w == null) return;
-    w.size = Size(
-      s.width.clamp(kMinW, screen.width * 1.2).toDouble(),
-      s.height.clamp(kMinH, screen.height * 0.9).toDouble(),
-    );
+    w.size = _clampSize(s);
     notifyListeners();
   }
 
   /// أي نافذة (وأي جزء منها) تحت النقطة، من الأعلى للأسفل.
   (AppWindow, WinPart)? hit(Offset p) {
     for (final w in windows.reversed) {
+      if (!w.visible) continue;
       final r = w.rect;
       if (!r.contains(p)) continue;
       if (p.dx > r.right - kHandle && p.dy > r.bottom - kHandle) {
